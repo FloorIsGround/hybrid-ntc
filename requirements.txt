@@ -1,0 +1,11 @@
+# Core dependencies for VRC Hybrid Laplacian NTC (hybrid-ntc/vrc_hybrid_ntc.py)
+# Install PyTorch matching your CUDA version from https://pytorch.org/get-started/locally/
+torch>=2.2.0
+numpy>=1.26.0
+Pillow>=10.0.0
+etcpak>=0.9.10
+texture2ddecoder>=1.0.5
+
+# Optional (only needed for visual report charts & motion comparison MP4 scripts)
+matplotlib>=3.8.0
+imageio[ffmpeg]>=2.34.0

@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+
+# Generated demo datasets and training outputs
+demo_data/
+demo_out/
+data/
+results/
+
+# Unity caches, third-party/VRChat SDK packages, binaries, and temp workspaces
+Library/
+Temp/
+Obj/
+Logs/
+UserSettings/
+Packages/
+*.vrca
+*.unitypackage
+*.dll
+*.exe
+*.csproj
+*.sln
+*.dds
+*.pt
+*.rgba16f
