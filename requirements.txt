@@ -1,4 +1,4 @@
-# Core dependencies for VRC Hybrid Laplacian NTC (hybrid-ntc/vrc_hybrid_ntc.py)
+# Core dependencies for VRC Hybrid NTC (V3 vrc_bc5_ntc.py & V2 vrc_hybrid_ntc.py)
 # Install PyTorch matching your CUDA version from https://pytorch.org/get-started/locally/
 torch>=2.2.0
 numpy>=1.26.0

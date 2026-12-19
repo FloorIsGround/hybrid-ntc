@@ -1,194 +1,190 @@
-# VRC Hybrid Laplacian NTC: Reproducible Prototype & Guide
+# VRC Hybrid NTC: Per-Tile Bilinear BC5 (V3) & Laplacian Hybrid Texture Compression
 
-A general-purpose, open, reproducible prototype for compressing **multi-variant PC VRChat avatar textures** (4–16+ UV-aligned outfit colorways/designs) into **DX11 Shader Model 5.0** textures and shaders, **eliminating the moving-camera distance shimmer** that plagues pure neural texture compression while dramatically outperforming conventional downscaling.
+A general-purpose, open, reproducible toolkit for compressing **multi-variant PC VRChat avatar textures** (4–16+ UV-aligned outfit colorways/designs, or 11-channel PBR sets) into native **DX11 Shader Model 5.0** textures and Unity 2022.3 shaders — achieving **BC7-class and near-lossless 8-bit PNG quality (`49–55 dB`)** at **`1.6×–3.2×` smaller VRAM than Native 2K BC7**, **`2.7×–3.2×` faster GPU frame times** than neural MLPs (`0.049–0.059 ms` at 25% VR on RTX 4070 Ti), and **zero distance shimmer**.
 
 > **100% CC0-verified & publishable:** All scripts, benchmarks, shaders, and comparison visuals in this repository use CC0 Poly Haven textures and procedural motifs (see [`ASSETS_LICENSE.md`](ASSETS_LICENSE.md)). Code is MIT-licensed ([`LICENSE`](LICENSE)). No private or third-party licensed avatar assets are included.
 
 ---
 
-## 1. Why Pure Neural Texture Compression Shimmers on Moving Cameras
+## What's New in V3: Per-Tile Bilinear BC5 (`vrc_bc5_ntc.py`)
 
-When evaluating conventional conditioned neural texture codecs (4 differentiable BC1 latent textures + tiny ReLU MLP) across continuous zoom/pan camera trajectories, three compounding mechanisms drive coarse-mip flicker (`Mip 3–6`, `256² → 32²`):
+Earlier neural texture compression (including our V2 BC1+MLP codec) was bottlenecked by two physics limits: **BC1's 1D-line 4×4 blocks** capped quality around `32–35 dB` vs. lossless PNG (~15–18 dB below Native BC7), and running a **per-pixel ReLU MLP** cost `~0.16 ms` at 25% VR.
 
-1. **Coarse-Mip BC1 4×4 1D-Line Collapse:** At Mip 0 (`2048²`), a 4×4 BC1 block spans ~2 mm of cloth, so 3 packed latent channels fit cleanly along one 1D line segment per block. At Mip 5 (`64²`), one 4×4 BC1 block spans `128×128` original texels across *all* packed designs simultaneously. A 1D BC1 line segment physically cannot represent 3 uncorrelated 2D patterns at once, injecting spatially uncorrelated white noise across texels and mip levels.
-2. **Non-Commutativity of `Decode(MLP(filter(z)))` vs. `filter(Decode(MLP(z)))`:** Hardware bilinear/trilinear filtering averages latents *before* the nonlinear ReLU MLP and color curve, whereas standard sRGB textures filter in **linear light**. On high-contrast dark cloth with bright motifs (e.g., white stars on black denim), convex ReLU dead zones + output clamping + sRGB/quadratic curve curvature cause large downward midpoint sags between texel centers.
-3. **Frozen-MLP Subpixel Calibration Ripple:** Trying to fix midpoint sag by calibrating coarse BC1 mips with a frozen nonlinear MLP forces exact texel centers to overshoot upward (`+5` to `+10` RGB levels), baking an egg-crate ripple into every coarse texel cell that flickers whenever the camera pans or zooms.
-
----
-
-## 2. The Solution: Laplacian Residual Hybrid Mip-Split NTC
-
-Instead of asking a neural codec to fight coarse-mip BC1 physics, **Hybrid Laplacian NTC** splits the mip pyramid cleanly where each representation is strongest:
+**V3 replaces both BC1 latents and the nonlinear MLP** with a simpler, faster, higher-precision architecture:
 
 ```text
   Camera Distance (DX11 Hardware LOD from ddx/ddy)
-  ├── Close / Mirror (Mip 0 for 1024² split, or Mip 0..1 for 512² split)
-  │     ntcLin = SrgbToLinear(saturate(CoarseBase(u, v, variant) + MLP_detail(Lat0..3, variant)))
-  │     outLin = lerp(baseLin, ntcLin, saturate(split_mip - lod))
-  │     • 100% of neural BC1 latents + MLP focus ONLY on zero-mean high-frequency detail
-  │     • When coarse=1024px (split_mip=1), Lat0..Lat3 export as single-mip (Mip 0 only),
-  │       saving 25% latent VRAM and sampling via SampleLevel(..., 0) with zero exp2 clamp ALU
-  │     • SVD-initialized per-variant linear skip + ReLU residual (automatic for any N variants)
-  │     • Patchwork hard-edge importance sampling (30% of samples mined from top-20% edges)
-  │     • Optional direct reprojection-consistency loss, spike-hinge loss, and midpoint-aware BC1 refine
-  │
-  ├── Smooth Transition (1 octave: Mip 0.0 → 1.0 for 1024² split, or Mip 1.0 → 2.0 for 512²)
-  │     • Exact linear-light trilinear fade into native CoarseArray
+  ├── Close / Mirror (Mip 0 for 1K BC7 split, or Mip 0..1 for 512² BC7 2-Mip split)
+  │     res_sRGB = bias(u,v) + Σ_{d=0..D-1} W_d(u,v) * (BC5_Latent_d(u,v) - 0.5)
+  │     fullLin  = SrgbToLinear(saturate(LinearToSrgb(CoarseBC7(u,v)) + clamp(res_sRGB, -1, 1)))
+  │     outLin   = lerp(CoarseBC7_Lin, fullLin, saturate(split_mip - lod))
+  │     • Bit-exact Differentiable BC5_UNORM (RGTC2) latents: 2 independent 8-bit endpoint
+  │       + 3-bit (8-level) linear channels per block — zero BC1 1D-line collapse
+  │     • Per-tile continuous bilinear basis field (64×64 RGBA32 UNORM, exact-zero q=128,
+  │       mandatory Clamp): every 32×32 texel patch gets its own linear decoder in L1 cache
+  │     • ZERO nonlinear MLP: 4–6 vec3 MADs total (−87% MADs, 0 register spills, 0 B ICB)
+  │     • 2-Mip BC5 default (split_mip=2) compresses BOTH Mip 0 (2048²) and Mip 1 (1024²)
+  │       over a tiny 512² BC7_UNORM_SRGB coarse array!
   │
   └── Mid / Far / Crowded Instances (lod >= split_mip)
-        [branch] skips ALL 4 latent reads and the ENTIRE MLP!
-        • Compiled DX11 ps_5_0 far branch = 3 instructions, 1 coarse tap, 0 neural ops
-        • Exact 0.0000 distance/motion shimmer, matches Native 2K BC1 GPU cost (0.035 ms at 25% VR cov)
+        [branch] skips ALL BC5 latent reads and ALL basis reads!
+        • Native BC7_UNORM_SRGB coarse mip pyramid: exact 0.000 far shimmer, 0.033–0.036 ms GPU
 ```
 
-**Why this costs so little VRAM:**
-For 8 variants, an entire native sRGB BC1 `Texture2DArray` costs **`1.333 MiB`** at `512²` (`Mip 2..11`) or **`5.333 MiB`** at `1024²` (`Mip 1..11`). Because `_CoarseArray` is already in VRAM for distance stability, reusing it as the **Laplacian base layer** at Mip 0 is **0 extra bytes of VRAM**. At `1024²` (`split_mip=1`), `Lat0..Lat3` never need Mips 1–11, dropping 25% of latent VRAM so `Low + 1024px` (`8.03 MiB`) costs the exact same VRAM as `High + 512px` (`8.04 MiB`) while delivering `0.0000` error from Mip 1 to infinity.
+![V3 Per-Tile Bilinear BC5 Pareto & RTX 4070 Ti GPU Timing](docs/media/v3_pareto_and_gpu.png)
+
+![100% CC0 Close-Up Detail & 8x Error vs Lossless 2K PNG](docs/media/v3_closeup_bc7_parity.png)
 
 ---
 
-## 3. Verified CC0 Benchmark Results (RTX 4070 Ti)
+## 1. Verified CC0 Benchmark Results (Measured Strictly vs. Lossless 2K PNG)
 
-### Benchmark A: CC0 8-Variant High-Contrast Shimmer-Stress Garment (`2048²`, ~79% UV coverage)
-Includes pure black denim + bright white stars (`v1`), inverted light denim + black stars (`v0`), crimson/oxblood twill, arctic camo, distressed grunge, ombre fade, and thin crisp monochrome graphics (`v7`).
+Full ablations, bytecode disassembly, and hardware profiling live in [`docs/v3_bc5_report.md`](docs/v3_bc5_report.md).
 
-| Method (All 8 Variants) | VRChat VRAM | Mip 0 PSNR | Mip 0 MAE (`v1`) | Near Motion Reproj (`M0→1.5`) | Near `>10px` | Transition Reproj (`M1.85→3.85`) | Far Reproj (`M4→5`) | Far `>10px` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Native 2K BC7 *(unpacked)* | 42.67 MiB | - | - | - | - | - | - | - |
-| Native 2K BC1 *(reference)* | 21.33 MiB | ∞ | 0.00 | 0.000 | 0.000% | 0.000 | 0.000 | 0.000% |
-| **1K BC1 Control** | **5.33 MiB** | **26.67 dB** | **5.14** | 0.519 | 0.486% | 0.000 | 0.000 | 0.000% |
-| Pure Legacy NTC + Mipfit *(baseline)* | 6.71 MiB | 36.04 dB | 2.35 (1.39) | - | - | 1.101 *(1.61%)* | **1.979** | **4.005%** |
-| **Laplacian 512px Low** *(`< 1K BC1 VRAM!`)* | **4.92 MiB** | **34.65 dB** | 2.59 (1.29) | 0.809 | - | **0.051** *(0.000%)* | **0.000** | **0.000%** |
-| **Laplacian 512px High** *(8 MiB static winner)* | **8.04 MiB** | **38.12 dB** | 1.77 (0.93) | 0.679 | 0.610% | **0.028** *(0.000%)* | **0.000** | **0.000%** |
-| **Laplacian 1024px Low** *(8 MiB motion winner)* | **8.03 MiB** | **36.62 dB** | 2.09 (1.08) | **0.319** | **0.179%** | **0.000** *(0.000%)* | **0.000** | **0.000%** |
-| **Laplacian 1024px High** *(Recommended)* | **10.38 MiB** | **39.58 dB** | **1.50 (0.87)** | **0.259** | **0.151%** | **0.000** *(0.000%)* | **0.000** | **0.000%** |
-| **Laplacian 1024px High + Reproj/Spike** | **10.38 MiB** | **39.19 dB** | 1.64 (0.97) | 0.269 | **0.118%** *(−22%)* | **0.000** *(0.000%)* | **0.000** | **0.000%** |
-| **Laplacian 1024px Ultra (`w=32`)** *(Near-Lossless)* | **13.38 MiB** | **41.61 dB** | **1.24 (0.73)** | **0.231** | **0.097%** | **0.000** *(0.000%)* | **0.000** | **0.000%** |
+### Benchmark A: CC0 8-Variant Full-Color Techwear Wardrobe (`2048²`, vs. Lossless PNG)
 
-### Benchmark B: CC0 8-Colorway Full-Color Techwear Wardrobe (`data/case_b1_wardrobe_8variants`)
-- **Conventional 1K BC1 (`5.33 MiB`):** Mip 0 = `24.45 dB` (`10.40 MAE`), Near Motion Reproj = `1.073` (`1.87% >10px`).
-- **Laplacian 512px High (`8.04 MiB`):** Mip 0 = **`39.12 dB`** (`+14.67 dB` over 1K BC1), Near Motion Reproj = `0.886` (`0.45% >10px`, 4.2× fewer flickers), Transition = `0.069` (`0.000% >10px`), Far = `0.0000`.
-- **Laplacian 1024px Low (`8.03 MiB`):** Mip 0 = **`35.62 dB`** (`+11.17 dB` over 1K BC1), Near Motion Reproj = **`0.487`** (**`0.217% >10px`**, **8.6× fewer flickers than 1K BC1!**), Transition = **`0.0000`**, Far = **`0.0000`**.
+| Method (All 8 Variants) | VRChat VRAM | vs. 2K BC7 | Mip 0 PSNR | Mip 0 MAE | Exact `0/255` | Within `±1/255` |
+|---|---:|---:|---:|---:|---:|---:|
+| Raw Uncompressed `8×2K RGBA8` | 170.67 MiB | 0.25× | ∞ | 0.00 | 100.0% | 100.0% |
+| Native 2K BC7 *(quality target)* | 42.67 MiB | 1.00× | **48.35 dB** | 0.65 | 51.5% | 90.1% |
+| Native 2K BC1 | 21.33 MiB | 2.00× | 32.66 dB | 3.74 | — | — |
+| V2 Hybrid BC1 + MLP (`1024px Low`) | 8.03 MiB | 5.31× | 31.93 dB | 4.10 | — | — |
+| **V3 `D=4` (`2×BC5`, 1-Mip + `1K BC7`)** | **18.96 MiB** | **2.25×** | **50.81 dB** *(beats BC7!)* | 0.45 | — | — |
+| **V3 `D=6` (`3×BC5`, 1-Mip + `1K BC7`)** | **23.09 MiB** | **1.85×** | **52.82 dB** *(+4.5 dB vs BC7)* | 0.35 | — | — |
+| **V3 `D=8` (`4×BC5`, `RGBA32` Basis)** | **27.00 MiB** | **1.58×** | **54.35 dB** *(+6.0 dB vs BC7)* | **0.29** | **71.3%** | **99.2%** |
+| **V3 `D=10` (`5×BC5`, Raw Parity)** | **31.30 MiB** | **1.36×** | **55.4+ dB** | **0.25** | **75.1%** | **99.4%** |
 
-### Benchmark C: Real Unity 2022.3.22f1 + VRChat SDK 3.10.6 `.vrca` & Hardware RTX 4070 Ti DX11 `ps_5_0` Perf
-All 7 variants were built offline into real Win64 `.vrca` bundles on a rigged CC0 procedural Humanoid mannequin, audited with exact VRChat `mip_bytes()` accounting + SHA-256 BC1 payload checks, disassembled with Unity's `D3DCompiler_47.dll`, and timed with hardware `D3D11_QUERY_TIMESTAMP` on an RTX 4070 Ti via Wine64 + DXVK 2.6.2 ([`docs/dx11_perf_report.md`](docs/dx11_perf_report.md)):
+### Benchmark B: CC0 8-Variant High-Contrast Shimmer-Stress (`2048²`, vs. Lossless PNG)
+Includes pure black denim + bright white stars, brass zipper weave, crimson/oxblood twill, arctic camo, ombre fade, and thin crisp monochrome graphics (`v7`).
 
-| Variant | VRC SDK Rank | Exact VRAM | `.vrca` Download | BC1 Bit-Exact | `ps_5_0` Ops / Temps / Spills | Close GPU (`Mip 0`, 25% / 100% VR) | Transition GPU (`Mip 1.5`, 25% / 100%) | Far GPU (`Mip 3.0`, 25% / 100%) |
-|---|---|---:|---:|---|---|---:|---:|---:|
-| Native 2K BC1 | Excellent | 21.33 MiB | 7.49 MiB | PASS | 143 / 9 / 0 | 0.035 / 0.137 ms | 0.035 / 0.138 ms | 0.035 / 0.137 ms |
-| Pure Legacy NTC | Excellent | 6.71 MiB | 4.94 MiB | PASS | 293 / 9 / 0 | 0.095 / 0.392 ms | 0.096 / 0.397 ms | 0.100 / 0.397 ms |
-| **Laplacian 512px High** | Excellent | 8.04 MiB | 4.93 MiB | PASS | 462 / 19 / 0 | 0.162 / 0.660 ms | 0.169 / 0.672 ms | **0.036 / 0.143 ms** |
-| **Laplacian 1024px Low** | Excellent | 8.03 MiB | 3.80 MiB | PASS | 456 / 19 / 0 | 0.162 / 0.671 ms | **0.035 / 0.141 ms** | **0.035 / 0.141 ms** |
-| **Laplacian 1024px High** | Excellent | **10.38 MiB** | 5.57 MiB | PASS | 456 / 19 / 0 | 0.161 / 0.666 ms | **0.035 / 0.142 ms** | **0.035 / 0.143 ms** |
+| Method (All 8 Variants) | VRChat VRAM | Mip 0 PSNR | Mip 1 PSNR | Exact `0/255` | Within `±1/255` | Transition `>10px` | Far Reproj |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Native 2K BC7 *(target)* | 42.67 MiB | **53.08 dB** | **51.5+ dB** | 76.1% | 98.1% | 0.000% | 0.000 |
+| Native 2K BC1 | 21.33 MiB | 35.73 dB | — | — | — | — | — |
+| V2 Hybrid BC1 + MLP (`1024px High`) | 10.38 MiB | 34.89 dB | — | — | — | 0.000% | 0.000 |
+| **V3 2-Mip `D=6` (`3×BC5` + `512² BC7`)** *(Default)* | **18.46 MiB** | **49.16 dB** | **49.58 dB** | 60.8% | 93.4% | **0.000%** | **0.000** |
+| **V3 1-Mip `D=6` (`3×BC5` + `1K BC7`)** | **24.21 MiB** | **50.60 dB** | *(1K BC7)* | 67.8% | 95.7% | **0.000%** | **0.000** |
+| **V3 1-Mip `D=8` (`4×BC5` + `1K BC7`)** | **28.70 MiB** | **52.6+ dB** | *(1K BC7)* | 73.7% | 97.6% | **0.000%** | **0.000** |
+| **V3 1-Mip `D=10` (`5×BC5`, Raw Parity)** | **33.20 MiB** | **53.98 dB** *(beats BC7!)* | *(1K BC7)* | **78.3%** | **98.5%** | **0.000%** | **0.000** |
 
-- **73/73 BC1 DDS payloads survived SHA-256 byte-for-byte** inside the built `.vrca` files (zero Unity recompression).
-- **Zero register spills (`dcl_indexableTemp = 0`)**; dynamic `[branch]` strictly isolates all 4 latent taps + MLP (far branch = **3 instructions, 1 tap, 0 neural ops**).
-- **`High + 1024px` drops −79% GPU frame time already at `Mip 1.5`** to **`0.035 ms`** (25% VR coverage), matching Native 2K BC1 (`0.035 ms`), and achieves **`0.000` temporal MAE** across Transition and Far in real Unity 3D Vulkan captures ([`docs/media/unity_3d_comparison.png`](docs/media/unity_3d_comparison.png)).
+### Benchmark C: Phase 1 Case A — 11-Channel PBR (Albedo + Normal XY + ORM + Emissive)
+Per-Tile Bilinear BC5 also solves pure NTC's historic normal-map weakness (`4.41°` mean error in Phase 1):
+- **V3 Bilinear `32²` `3×BC5` (`16.9 MiB`):** **`44.22 dB`** overall vs. PNG with **`0.94°` normal error** — matching dedicated 2K BC5 (`0.95°`) while beating `4×2K BC7` (`21.3 MiB`, `38.61 dB`, `1.70°`).
 
-![Real Unity 3D Moving-Camera Comparison](docs/media/unity_3d_comparison.png)
+### Benchmark D: Compiled Win64 DX11 `ps_5_0` & RTX 4070 Ti Hardware GPU Timing
+Compiled with Unity 2022.3's `D3DCompiler_47.dll -O3` (full `ForwardBase` `UNITY_BRDF_PBS` PBR) and measured via hardware `D3D11_QUERY_TIMESTAMP` on an **RTX 4070 Ti** (`Driver 595.112.07`, DXVK `2.6.2`). All V3 shaders have **`0` register spills**, **`0 B` ICB**, and clean `[branch]` far-path isolation:
 
-![RTX 4070 Ti D3D11 GPU Timing Benchmark](docs/media/gpu_timing_chart.png)
-
-![CC0 Quantitative Pareto & Shimmer Proof](docs/media/shimmer_and_pareto.png)
-
-![CC0 Close-Up Detail & 5x Error Maps](docs/media/closeup_comparison.png)
-
-### Moving-Camera Comparison Videos
-- **Transition Seam Microscope (`Mip 1.0 → 2.5` on `v1_black_stars`):** [`transition_seam_motion.mp4`](docs/media/transition_seam_motion.mp4)
-- **Full Distance Sweep (`Mip 0.5 → 5.0` on `v7_mono_graphics`):** [`full_distance_sweep.mp4`](docs/media/full_distance_sweep.mp4)
-- **Unity 3D Curved Mannequin Motion Sweep:** [`unity_3d_motion_sweep.mp4`](docs/media/unity_3d_motion_sweep.mp4)
+| Shader (`ForwardBase` PBR) | `ps_5_0` Ops (MADs) | Temps / Spills | Close `M0` (25% VR) | Far `M3` (25% VR) | 100% 4K×2K Stereo `M0` | % of 90 Hz (`25% / 100%`) | Speedup vs. V2 MLP |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Native 2K BC7 | 126 (22) | 8 / 0 | `0.031 ms` | `0.031 ms` | `0.124 ms` | `0.28% / 1.12%` | — |
+| **V3 1S `D=4` (`2×BC5`)** | **183 (34)** | **9 / 0** | **`0.049 ms`** | `0.033 ms` | **`0.191 ms`** | **`0.44% / 1.71%`** | **3.21×** |
+| **V3 1S `D=6` (`3×BC5`, `RGBA32`)** | **191 (36)** | **11 / 0** | **`0.054 ms`** | `0.036 ms` | **`0.216 ms`** | **`0.49% / 1.94%`** | **2.90×** |
+| **V3 1S `D=6` (`3×BC5` 2-Mip)** | **195 (36)** | **11 / 0** | **`0.059 ms`** | `0.036 ms` | **`0.235 ms`** | **`0.53% / 2.11%`** | **2.65×** |
+| **V3 1S `D=8` (`4×BC5` Raw)** | **199 (38)** | **14 / 0** | **`0.058 ms`** | `0.034 ms` | **`0.235 ms`** | **`0.53% / 2.11%`** | **2.70×** |
+| V2 Hybrid BC1 + MLP (`r5_02`) | 456 (285) | 19 / 0 | `0.158 ms` | `0.035 ms` | `0.663 ms` | `1.42% / 5.96%` | 1.00× |
 
 ---
 
-## 4. Quickstart for Creators & Agents
+## 2. Quickstart: V3 Per-Tile Bilinear BC5 (Recommended)
 
 All commands run offline using Python (`pip install -r requirements.txt`, with PyTorch + `etcpak` + `texture2ddecoder`).
 
-### Step 0: Optional Offline CC0 Demo Dataset (No Avatar Assets Needed)
+### Step 0: Optional Offline CC0 Demo Dataset (Zero External Downloads Needed)
 ```bash
 python examples/generate_cc0_demo.py --output-dir demo_data/cc0_garment_8var
 ```
 
-### Step 1: Pre-Flight Analysis (Should you use NTC on this outfit?)
-```bash
-python vrc_hybrid_ntc.py analyze --input-dir /path/to/variant_pngs --mask /path/to/uv_mask.png
-```
-**Decision Rule:**
-- **< 4 variants or single toon face/eyes/lace/micro-barcodes:** Keep conventional BC7/BC1.
-- **4–16 UV-aligned outfit variants (`2048²` or `4096²`):**
-  - **Best all-around (zero transition/far error + native GPU cost from Mip 1.5+):** `--preset high --coarse-size 1024 --width 24` (`10.38 MiB` for 8×2K; 2.06× vs 2K BC1, 4.11× vs 2K BC7). Add `--reproj-weight 0.50 --spike-weight 4.0 --bilerp-refine 0.50` to cut close-up `>10px` edge sparkles by −22%.
-  - **Balanced 8 MiB (motion + GPU speed priority):** `--preset low --coarse-size 1024 --width 24` (`8.03 MiB` for 8×2K)
-  - **Balanced 8 MiB (max static Mip 0 sharpness):** `--preset high --coarse-size 512 --width 24` (`8.04 MiB` for 8×2K)
-  - **Tightest budget (`< 1K BC1` VRAM!):** `--preset low --coarse-size 512 --width 24` (`4.92 MiB` for 8×2K)
-  - **Hero / near-lossless close-ups:** `--preset ultra --coarse-size 1024 --width 32` (`13.38 MiB` for 8×2K, `41.61 dB`, `< 0.1%` near sparkles)
+### Step 1: Encode a Multi-Variant Garment Bank (`vrc_bc5_ntc.py encode`)
+Always encode directly from your **lossless source PNGs** (not previously DXT1-compressed textures) so V3 preserves true BC7/PNG fidelity:
 
-### Step 2: Encode & Export DDS + DX11 SM 5.0 Shader
 ```bash
-python vrc_hybrid_ntc.py encode \
+# Recommended balanced BC7-class preset (2-Mip BC5 over 512² BC7 coarse, RGBA32 Clamp basis)
+# For 8×2K variants: ~13.2 MiB at D=4 (2×BC5) or ~18.5 MiB at D=6 (3×BC5) vs 42.7 MiB native 2K BC7!
+python vrc_bc5_ntc.py encode \
   --input-dir /path/to/variant_pngs \
   --mask /path/to/uv_mask.png \
-  --output-dir /path/to/output_bundle \
-  --preset high \
-  --mode laplacian_srgb \
-  --activation relu \
-  --width 24 \
-  --coarse-size 1024 \
-  --steps 7000 \
-  --hard-frac 0.30 \
-  --refine-passes 3
+  --output-dir /path/to/v3_bank_out \
+  --size 2048 \
+  --channels 6 \
+  --split-mip 2 \
+  --grid 64 \
+  --basis-format rgba32 \
+  --steps 2500 \
+  --input-row-order top_down
 ```
-*(By default, `--input-row-order top_down` with `--flip-y` ON flips standard top-down PNGs from Blender/Substance/Krita into Unity's bottom-up `Texture2D.LoadRawTextureData` row order so they align with standard mesh UVs and `_BumpMap`. Pass `--input-row-order unity_bottom_up` if your inputs were already extracted in Unity's raw bottom-up row order.)*
 
-This exports a self-contained bundle folder (~2 minutes on an RTX 4070 Ti):
-- `Lat0.dds .. Lat3.dds`: bit-exact DX11 DXT1 linear latent maps (Mip 0 only at `--coarse-size 1024`)
-- `CoarseArray/v00_*.dds ..`: bit-exact native sRGB DXT1 coarse mip chains (`1024²`, `512²`, or `256²`)
-- `Fallback_256.dds`: mandatory `43.7 KiB` `_MainTex` VRChat shader-blocked fallback
-- `VRC_HybridNTC_Decoder.cginc`: FP16-rounded baked constants (0 B VRAM, zero `dcl_indexableTemp`)
-- `VRC_HybridNTC_Wardrobe.shader`: VRChat PC VR-ready Unity 2022.3 / DX11 SM 5.0 PBR shader (NTC in `ForwardBase`, zero-NTC native `_CoarseArray` in `ForwardAdd`, zero-NTC `ShadowCaster`)
-- `bundle_manifest.json`: exact VRAM accounting, row order, & SHA-256 checksums
+**Choosing `--channels` & `--split-mip`:**
+- **`--channels 4 --split-mip 2`** *(PC Good budget, ~13.2 MiB for 8×2K, ~14.8 MiB for 12×2K)*: 2× `BC5` (2-mip) over `512² BC7`, `0.049 ms` GPU. Huge jump over BC1/V2 (`+12–18 dB`).
+- **`--channels 6 --split-mip 2`** *(Recommended all-around, ~18.5 MiB for 8×2K, ~20.2 MiB for 12×2K)*: 3× `BC5` (2-mip) over `512² BC7`, `49–53 dB` BC7-class across both Mip 0 & Mip 1.
+- **`--channels 8 --split-mip 1`** *(Hero / near-lossless 8-bit PNG parity, ~27–29 MiB for 8×2K)*: 4× `BC5` (1-mip) over `1024² BC7`, `0.000` transition & far shimmer, `97.6%–99.2%` within `±1/255`.
+- *Row order:* `--input-row-order top_down` (default) flips standard Blender/Substance/Krita PNGs into Unity's bottom-up DDS row order. Pass `--input-row-order unity_bottom_up` only if inputs were already extracted bottom-up.
 
-### Step 3: Verify Quality, Shimmer, & C++ HLSL Parity
+This exports a self-contained V3 bundle:
+- `Lat0.dds .. Lat{K-1}.dds`: DX10 `BC5_UNORM` (`dxgiFormat=83`) linear latent maps (exact 1-mip or 2-mip)
+- `CoarseArray/v00_*.dds ..`: DX10 `BC7_UNORM_SRGB` (`dxgiFormat=99`) full coarse mip chains
+- `BasisArray.rgba32` *(or `.rgba16f`)*: `64×64` per-tile continuous bilinear basis field
+- `Fallback_256.dds`: `43.7 KiB` DXT1 `_MainTex` fallback for VRChat shader-blocked safety settings
+- `VRC_BC5NTC_Decoder.cginc` + `VRC_BC5NTC_Wardrobe.shader`: VRChat PC DX11 SM 5.0 PBR shader (`ForwardBase` V3 decode, zero-NTC native `_CoarseArray` in `ForwardAdd`, zero-NTC `ShadowCaster`)
+- `v3_manifest.json`: exact VRAM breakdown, quantization scales, & SHA-256 checksums
+
+### Step 2: Verify Against Lossless PNG, Moving-Camera Shimmer, & C++ HLSL Parity
 ```bash
-python vrc_hybrid_ntc.py verify --bundle-dir /path/to/output_bundle
+python vrc_bc5_ntc.py verify --bundle-dir /path/to/v3_bank_out
 ```
-Supports both single-bank (`bundle_manifest.json`) and multi-bank (`multibank_manifest.json`) bundles. Outputs `verification_report.json` checking:
-1. Exact VRChat `mip_bytes()` VRAM breakdown (and DDS / `WeightLUT` SHA-256 verification).
-2. Per-mip (`Mip 0..6`) Center, Bilinear-Midpoint, and Trilinear-Midpoint error (single-bank).
-3. Three 21-frame continuous-zoom + subpixel-pan moving-camera world-space reprojection trajectories (`Near M0→1.5`, `Transition M1.85→3.85`, `Far M4→5`).
-4. Direct `g++ -std=c++17 -O2` compilation & execution parity of the generated `.cginc` (`max_abs_diff < 1e-5`).
+Checks SHA-256 byte integrity, Mip 0 & Mip 1 PSNR/MAE/`uint8` exact-match vs. lossless PNG, seam-centered moving-camera motion trajectories (`Near`, `Seam`, `Far`), and compiles + runs the generated `.cginc` directly via `g++ -std=c++17 -O2` (`0.00e+00` parity).
 
-### Step 4: Optional Multi-Bank Packing (Full Multi-Garment Wardrobes)
-To pack multiple garment families (e.g., Tops, Jeans, Pajamas, each trained on its own UV layout) into one shared `Texture2DArray` shader without multiplying texture slots:
+### Step 3: Optional Multi-Bank Packing (Full Multi-Garment Wardrobes)
+Pack multiple UV-distinct garment families (e.g., Tops, Jeans, Pajamas — even with mixed `D=4` and `D=6` channels!) into one unified `Texture2DArray` shader:
 ```bash
-python vrc_hybrid_ntc.py pack-banks \
-  --banks /path/to/bank0 /path/to/bank1 /path/to/bank2 \
-  --output-dir /path/to/multibank_bundle \
-  --weight-mode auto   # auto selects lut for multi-bank; icb available explicitly
+python vrc_bc5_ntc.py pack-banks \
+  --banks /path/to/bank0_tops /path/to/bank1_jeans /path/to/bank2_pajamas \
+  --output-dir /path/to/v3_multibank_bundle
 ```
-- Packs `Lat0..Lat3` into four `Texture2DArray`s (1 slice per bank) + one unified `CoarseArray` (`Texture2DArray`) + `VRC_HybridNTC_MultiBank.cginc` (with automatic `kMbVarToBank` lookup so creators drive a single `_VariantIndex`) + `VRC_HybridNTC_MultiBank.shader` (full stereo-instanced `UNITY_BRDF_PBS` in `ForwardBase`, zero-NTC native `_CoarseArray` in `ForwardAdd`, zero-NTC `ShadowCaster`).
-- **Why `--weight-mode lut` (`RGBAHalf` `WeightLUT`) is the default for multi-bank** (verified via Unity's `D3DCompiler_47` + RTX 4070 Ti `D3D11_QUERY_TIMESTAMP` + live Unity 2022.3 Win64 bundle build):
+Outputs shared `V3_Lat*.dds` arrays, unified `V3_CoarseArray`, unified `BasisArray.rgba32`, `VRC_BC5NTC_MultiBank.cginc` (for integrating into custom/Poiyomi shaders), and a standalone `VRC_BC5NTC_MultiBank.shader`.
 
-| Multi-Bank Mode (RTX 4070 Ti D3D11) | Weight Storage | FXC Compile (2 shaders) | Close `Mip 0` (25% / 100% VR) | Transition `Mip 1.5` (25% / 100%) | Far `Mip 3.0` (25% / 100%) | GPU & Unity Parity (`icb` vs `lut`) |
-| --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| 2-Bank `icb` *(16 variants)* | `12.5 KiB` ICB (`0 B` VRAM) | `9.68 s` | `0.740 / 2.761 ms` | `0.011 / 0.044 ms` | `0.009 / 0.039 ms` | baseline |
-| **2-Bank `lut`** *(16 variants)* | **`36.0 KiB`** `RGBAHalf` | **`0.35 s`** *(27× faster)* | **`0.442 / 1.774 ms`** *(−40%)* | `0.012 / 0.048 ms` | `0.010 / 0.039 ms` | **`0.00e+00`** |
-| 4-Bank `icb` *(32 variants)* | `24.9 KiB` ICB (`0 B` VRAM) | `18.98 s` | `0.760 / 3.008 ms` | `0.010 / 0.042 ms` | `0.010 / 0.039 ms` | baseline |
-| **4-Bank `lut`** *(32 variants)* | **`72.0 KiB`** `RGBAHalf` | **`0.35 s`** *(54× faster)* | **`0.442 / 1.778 ms`** *(−42%)* | `0.012 / 0.048 ms` | `0.010 / 0.039 ms` | **`0.00e+00`** |
-
-- `WeightLUT.rgba16f` (`RGBAHalf`) survived **SHA-256 bit-exact** inside a Unity 2022.3.22f1 Win64 AssetBundle, matched `icb` to **`0.000E+000`** in both raw D3D11 and live Unity `Camera.Render` readbacks across banks, removes DX11's `64 KiB` ICB limit, and eliminates OpenGLCore/Vulkan large-constant warnings.
-
-### Step 5: One-Click Unity 2022.3 Import & Demo Preview (Single-Bank & Multi-Bank)
-Copy [`unity/Editor/ImportHybridNTC.cs`](unity/Editor/ImportHybridNTC.cs) (and optionally [`unity/Editor/HybridNTCDemoPreview.cs`](unity/Editor/HybridNTCDemoPreview.cs)) into any `Assets/Editor/` folder in your Unity 2022.3 project, then run:
-- **`Tools → VRC Hybrid NTC → Import Bundle Folder...`:** Auto-detects single-bank (`bundle_manifest.json`) or multi-bank (`multibank_manifest.json`), loads DDS DXT1 blocks verbatim (zero PNG recompression), preserves existing asset GUIDs & material tweaks on reimport, sets Linear (`sRGB=OFF`) + Streaming OFF on `Lat0..Lat3`, packs `CoarseArray/*.dds` in exact manifest order, imports `WeightLUT.rgba16f` as point-filtered `RGBAHalf` when `weight_mode == "lut"`, wires `_MainTex` to `Fallback_256`, and creates/updates the material.
-- **`Tools → VRC Hybrid NTC → Create Demo Preview Scene`:** Optional zero-copyright procedural curved cloth swatch scene so you can test the imported material in Unity without an avatar model or VRChat SDK.
+### Step 4: One-Click Unity 2022.3 Import
+Copy [`unity/Editor/ImportV3BC5NTC.cs`](unity/Editor/ImportV3BC5NTC.cs) into any `Assets/Editor/` folder in Unity 2022.3, then run:
+- **`Tools → VRC Hybrid NTC → Import V3 BC5 Bundle Folder...`**
+  - Auto-detects both single-bank (`v3_manifest.json`) and multi-bank (`v3_multibank_manifest.json`).
+  - Loads raw DX10 `BC5_UNORM`, `BC7_UNORM_SRGB`, and `DXT1` DDS bytes verbatim (zero PNG recompression).
+  - Uses `GraphicsFormatUtility.GetGraphicsFormat` with explicit `mipCount` so 2-mip BC5 arrays serialize at exact `1.25×` VRAM (avoiding Unity's 12-mip over-allocation bug).
+  - Enforces **`TextureWrapMode.Clamp`** on `V3_BasisArray` (zero wrap bleed at tile boundaries).
+  - Preserves existing asset GUIDs on reimport and wires up a ready-to-use PBR Material.
 
 ---
 
-## 5. Verification Boundaries & Next Steps
+## 3. Legacy / Ultra-Tight-VRAM V2: Hybrid Laplacian BC1 + MLP (`vrc_hybrid_ntc.py`)
+
+If your VRAM budget is **under `1K BC1`** (`4.9–10.4 MiB` for 8×2K variants) and BC1-level fidelity (`34–41 dB` vs. BC1, `32–35 dB` vs. PNG) is sufficient, the original V2 Laplacian BC1+MLP toolchain remains fully supported alongside V3:
+
+- **CLI & Unity Importer:** [`vrc_hybrid_ntc.py`](vrc_hybrid_ntc.py) (`analyze`, `encode`, `verify`, `pack-banks` with `RGBAHalf` `WeightLUT`) + [`unity/Editor/ImportHybridNTC.cs`](unity/Editor/ImportHybridNTC.cs) + [`unity/Editor/HybridNTCDemoPreview.cs`](unity/Editor/HybridNTCDemoPreview.cs).
+- **V2 Benchmarks & Moving-Camera Proofs:** Full V2 DX11 hardware timing & `.vrca` audit in [`docs/dx11_perf_report.md`](docs/dx11_perf_report.md), visual reports ([`shimmer_and_pareto.png`](docs/media/shimmer_and_pareto.png), [`closeup_comparison.png`](docs/media/closeup_comparison.png), [`unity_3d_comparison.png`](docs/media/unity_3d_comparison.png), [`gpu_timing_chart.png`](docs/media/gpu_timing_chart.png)), and moving-camera MP4 captures ([`transition_seam_motion.mp4`](docs/media/transition_seam_motion.mp4), [`full_distance_sweep.mp4`](docs/media/full_distance_sweep.mp4), [`unity_3d_motion_sweep.mp4`](docs/media/unity_3d_motion_sweep.mp4)).
+
+<details>
+<summary>V2 BC1+MLP Quickstart Commands (click to expand)</summary>
+
+```bash
+python vrc_hybrid_ntc.py analyze --input-dir /path/to/variant_pngs --mask /path/to/uv_mask.png
+python vrc_hybrid_ntc.py encode \
+  --input-dir /path/to/variant_pngs --mask /path/to/uv_mask.png \
+  --output-dir /path/to/v2_bundle --preset high --mode laplacian_srgb \
+  --coarse-size 1024 --width 24 --steps 7000 --refine-passes 3
+python vrc_hybrid_ntc.py verify --bundle-dir /path/to/v2_bundle
+```
+
+</details>
+
+---
+
+## 4. Verification Boundaries & Repository Layout
 
 - **Verified:**
-  - Exact BC1 DDS byte round-trip (`0.00/255` vs `texture2ddecoder`) and **73/73 SHA-256 bit-exact survival** inside compiled Win64 `.vrca` bundles built via Unity 2022.3.22f1 + VRChat SDK 3.10.6 (offline, blank blueprint, `Excellent` rank).
-  - Live Win64 DX11 `ps_5_0` bytecode disassembly via Unity's `D3DCompiler_47.dll` (`0` register spills, clean 3-instruction `[branch]` far isolation) + real RTX 4070 Ti `D3D11_QUERY_TIMESTAMP` frame-time benchmarks via Wine64 + DXVK 2.6.2 (`< 0.00032/255` hardware-input MLP parity; `0.00e+00` `icb` vs. `lut` parity on both D3D11 and Unity `Camera.Render`).
-  - Real Unity 3D Vulkan moving-camera captures ([`docs/media/unity_3d_motion_sweep.mp4`](docs/media/unity_3d_motion_sweep.mp4)) and direct `g++` HLSL parity (`≤ 1.2e-7`).
-- **Remaining for live VRChat testing:** Native Windows VRChat headset client mirror & crowded-instance profiling, plus optional Poiyomi shader module integration.
+  - Exact DX10 `BC5_UNORM`, `BC7_UNORM_SRGB`, `RGBA32` (`Clamp`) DDS/raw round-trips and C++ HLSL parity (`0.00e+00`) in `vrc_bc5_ntc.py verify`.
+  - Real Unity 2022.3.22f1 + VRChat SDK Win64 DX11 shader compilation (`0` errors / `0` warnings across all passes) and `.vrca` binary verification (`RG_BC5_UNorm` exact `m2`, `RGBA_BC7_SRGB`, `R8G8B8A8_UNorm` `Clamp`, zero stale textures).
+  - Live Win64 DX11 `ps_5_0` bytecode disassembly via Unity's `D3DCompiler_47.dll -O3` (`0` register spills, `0 B` ICB, verified `[branch]` far isolation) + measured RTX 4070 Ti `D3D11_QUERY_TIMESTAMP` frame timings via Wine64 + DXVK 2.6.2.
 - **Platform scope:** PC VRChat only (DX11 SM 5.0); VRChat Quest/Android forbids custom shaders.
-- **Repository layout & licensing:** Core CLI in [`vrc_hybrid_ntc.py`](vrc_hybrid_ntc.py), Unity Editor tools in [`unity/Editor/`](unity/Editor/), offline CC0 demo & visual report generators in [`examples/`](examples/), DX11 hardware timing report in [`docs/dx11_perf_report.md`](docs/dx11_perf_report.md), Phase 1 foundational study in [`research/`](research/README.md), code under [`LICENSE`](LICENSE) (MIT), and media provenance in [`ASSETS_LICENSE.md`](ASSETS_LICENSE.md) (CC0 1.0).
+- **Repository layout & licensing:**
+  - **V3 (Recommended):** [`vrc_bc5_ntc.py`](vrc_bc5_ntc.py), [`unity/Editor/ImportV3BC5NTC.cs`](unity/Editor/ImportV3BC5NTC.cs), [`examples/make_v3_visual_report.py`](examples/make_v3_visual_report.py), [`docs/v3_bc5_report.md`](docs/v3_bc5_report.md)
+  - **V2 (Legacy BC1+MLP):** [`vrc_hybrid_ntc.py`](vrc_hybrid_ntc.py), [`unity/Editor/ImportHybridNTC.cs`](unity/Editor/ImportHybridNTC.cs), [`examples/`](examples/), [`docs/dx11_perf_report.md`](docs/dx11_perf_report.md)
+  - **Phase 1 foundational study:** [`research/`](research/README.md)
+  - **Licensing:** Code under [`LICENSE`](LICENSE) (MIT); all included visual media under [`ASSETS_LICENSE.md`](ASSETS_LICENSE.md) (CC0 1.0).
